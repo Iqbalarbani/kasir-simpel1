@@ -1,21 +1,12 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { printReceipt, testPrint } from "./print.js";
 
 const cfg = window.KASIR_CONFIG || {};
 const appEl = document.getElementById("app");
-
-const isConfigured =
-  cfg.supabaseUrl &&
-  cfg.supabasePublishableKey &&
-  !cfg.supabaseUrl.includes("YOUR_PROJECT_REF") &&
-  !cfg.supabasePublishableKey.includes("YOUR_KEY_HERE");
-
-const supabase = isConfigured
-  ? createClient(cfg.supabaseUrl, cfg.supabasePublishableKey)
-  : null;
+const TOKEN_KEY = "kasir_simpel_token";
 
 const state = {
-  session: null,
+  token: localStorage.getItem(TOKEN_KEY) || "",
+  userEmail: "",
   menus: [],
   ordersToday: [],
   cart: [],
@@ -47,16 +38,13 @@ function formatWaktuJakarta(dateInput) {
   }).format(d);
 }
 
-function getTodayRangeJakartaIso() {
-  const ymd = new Intl.DateTimeFormat("en-CA", {
+function getTodayJakartaYmd() {
+  return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Jakarta",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
   }).format(new Date());
-  const start = new Date(`${ymd}T00:00:00+07:00`).toISOString();
-  const end = new Date(`${ymd}T23:59:59.999+07:00`).toISOString();
-  return { start, end, ymd };
 }
 
 function escapeHtml(text) {
@@ -67,15 +55,22 @@ function escapeHtml(text) {
     .replace(/"/g, "&quot;");
 }
 
-function renderConfigNotice() {
-  appEl.innerHTML = `
-    <div class="wrap" style="max-width:460px;margin-top:48px;">
-      <div class="card">
-        <h2 style="margin-top:0;">Konfigurasi Belum Lengkap</h2>
-        <p class="muted">Isi <code>supabaseUrl</code> dan <code>supabasePublishableKey</code> di <code>config.js</code>, lalu muat ulang halaman.</p>
-      </div>
-    </div>
-  `;
+async function apiFetch(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (state.token) {
+    headers.set("Authorization", `Bearer ${state.token}`);
+  }
+  const res = await fetch(path, { ...options, headers });
+  if (res.status === 401) {
+    state.token = "";
+    localStorage.removeItem(TOKEN_KEY);
+    throw new Error("Sesi habis, silakan login ulang.");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || "Permintaan gagal.");
+  }
+  return data;
 }
 
 function renderLogin() {
@@ -100,83 +95,48 @@ function renderLogin() {
     state.error = "";
     const email = document.getElementById("email").value.trim();
     const password = document.getElementById("password").value;
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) {
-      state.error = error.message;
+
+    try {
+      const data = await apiFetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      state.token = data.token;
+      state.userEmail = data.user?.email || email;
+      localStorage.setItem(TOKEN_KEY, state.token);
+      await loadMenus();
+      await loadOrdersToday();
+      renderApp();
+    } catch (err) {
+      state.error = err.message || "Gagal login.";
       renderLogin();
-      return;
     }
-    state.session = data.session;
-    await loadMenus();
-    await loadOrdersToday();
-    renderApp();
   });
 }
 
 async function loadMenus() {
   state.loading = true;
   state.error = "";
-  const { data, error } = await supabase
-    .from("menus")
-    .select("*")
-    .eq("aktif", true)
-    .order("created_at", { ascending: false });
-  state.loading = false;
-  if (error) {
-    state.error = error.message;
-    return;
+  try {
+    state.menus = await apiFetch("/api/menus");
+  } catch (err) {
+    state.error = err.message;
+  } finally {
+    state.loading = false;
   }
-  state.menus = data || [];
 }
 
 async function loadOrdersToday() {
   state.loading = true;
   state.error = "";
-  const { start, end } = getTodayRangeJakartaIso();
-  const { data, error } = await supabase
-    .from("orders")
-    .select("id, items, total, bayar, kembalian, created_at")
-    .gte("created_at", start)
-    .lte("created_at", end)
-    .order("id", { ascending: false });
-  state.loading = false;
-  if (error) {
-    state.error = error.message;
-    return;
+  try {
+    state.ordersToday = await apiFetch("/api/orders/today");
+  } catch (err) {
+    state.error = err.message;
+  } finally {
+    state.loading = false;
   }
-  state.ordersToday = data || [];
-}
-
-async function resizeImageToJpeg(file, maxWidth = 600) {
-  const bitmap = await createImageBitmap(file);
-  const scale = bitmap.width > maxWidth ? maxWidth / bitmap.width : 1;
-  const width = Math.round(bitmap.width * scale);
-  const height = Math.round(bitmap.height * scale);
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d");
-  ctx.drawImage(bitmap, 0, 0, width, height);
-
-  return new Promise((resolve, reject) => {
-    canvas.toBlob(
-      (blob) => (blob ? resolve(blob) : reject(new Error("Gagal memperkecil foto."))),
-      "image/jpeg",
-      0.82
-    );
-  });
-}
-
-async function uploadMenuFoto(file) {
-  const blob = await resizeImageToJpeg(file, 600);
-  const fileName = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`;
-  const { error } = await supabase.storage
-    .from("menu")
-    .upload(fileName, blob, { contentType: "image/jpeg", upsert: false });
-  if (error) throw error;
-  const { data } = supabase.storage.from("menu").getPublicUrl(fileName);
-  return data.publicUrl;
 }
 
 function cartTotal() {
@@ -184,9 +144,9 @@ function cartTotal() {
 }
 
 function addToCart(menuId) {
-  const menu = state.menus.find((m) => m.id === menuId);
+  const menu = state.menus.find((m) => String(m.id) === String(menuId));
   if (!menu) return;
-  const existing = state.cart.find((item) => item.id === menuId);
+  const existing = state.cart.find((item) => item.id === menu.id);
   if (existing) {
     existing.qty += 1;
   } else {
@@ -313,7 +273,7 @@ function renderKasirTab() {
 }
 
 function renderMenuTab() {
-  const editing = state.menus.find((m) => m.id === state.editingId) || null;
+  const editing = state.menus.find((m) => String(m.id) === String(state.editingId)) || null;
   return `
     <div class="card" style="margin-bottom:16px;">
       <h3 style="margin-top:0;">${editing ? "Ubah Menu" : "Tambah Menu"}</h3>
@@ -364,7 +324,7 @@ function renderMenuTab() {
 }
 
 function renderRiwayatTab() {
-  const { ymd } = getTodayRangeJakartaIso();
+  const ymd = getTodayJakartaYmd();
   const totalPenjualan = state.ordersToday.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
 
   return `
@@ -419,7 +379,7 @@ function renderApp() {
       <div class="row" style="justify-content:space-between;margin-bottom:14px;">
         <div>
           <h2 style="margin:0;">${escapeHtml(cfg.namaCafe || "Kasir Simpel")}</h2>
-          <div class="muted">${escapeHtml(cfg.alamatCafe || "")} Â· ${escapeHtml(state.session?.user?.email || "")}</div>
+          <div class="muted">${escapeHtml(cfg.alamatCafe || "")}${state.userEmail ? ` Â· ${escapeHtml(state.userEmail)}` : ""}</div>
         </div>
         <div class="row">
           <button type="button" id="tab-kasir" class="${state.tab === "kasir" ? "primary" : "ghost"}">Kasir</button>
@@ -461,11 +421,12 @@ function renderApp() {
     renderApp();
   });
 
-  document.getElementById("logout-btn").addEventListener("click", async () => {
-    await supabase.auth.signOut();
-    state.session = null;
+  document.getElementById("logout-btn").addEventListener("click", () => {
+    state.token = "";
+    state.userEmail = "";
     state.cart = [];
     state.ordersToday = [];
+    localStorage.removeItem(TOKEN_KEY);
     renderLogin();
   });
 
@@ -547,31 +508,30 @@ function renderApp() {
       return;
     }
 
-    const kembalian = bayar - total;
-    const itemsPayload = state.cart.map((item) => ({
-      nama: item.nama,
-      harga: item.harga,
-      qty: item.qty,
-      catatan: item.catatan || "",
-    }));
-
     state.saving = true;
     renderApp();
 
     try {
-      const { data, error } = await supabase
-        .from("orders")
-        .insert({ items: itemsPayload, total, bayar, kembalian })
-        .select("id, items, total, bayar, kembalian, created_at")
-        .single();
-      if (error) throw error;
+      const order = await apiFetch("/api/orders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: state.cart.map((item) => ({
+            nama: item.nama,
+            harga: item.harga,
+            qty: item.qty,
+            catatan: item.catatan || "",
+          })),
+          bayar,
+        }),
+      });
 
-      state.lastOrder = data;
+      state.lastOrder = order;
       state.cart = [];
       state.cashInput = "";
-      state.message = `Transaksi #${data.id} tersimpan. Kembalian: ${formatRupiah(kembalian)}`;
+      state.message = `Transaksi #${order.id} tersimpan. Kembalian: ${formatRupiah(order.kembalian)}`;
       await loadOrdersToday();
-      printReceipt(data, cfg);
+      printReceipt(order, cfg);
     } catch (err) {
       state.error = err.message || "Gagal menyimpan transaksi.";
     } finally {
@@ -595,29 +555,25 @@ function renderApp() {
     renderApp();
 
     try {
-      const editing = state.menus.find((m) => m.id === state.editingId) || null;
-      const nama = document.getElementById("nama").value.trim();
-      const harga = parseInt(document.getElementById("harga").value, 10);
-      const kategori = document.getElementById("kategori").value.trim() || "Minuman";
+      const editing = state.menus.find((m) => String(m.id) === String(state.editingId)) || null;
+      const formData = new FormData();
+      formData.append("nama", document.getElementById("nama").value.trim());
+      formData.append("harga", String(parseInt(document.getElementById("harga").value, 10)));
+      formData.append("kategori", document.getElementById("kategori").value.trim() || "Minuman");
       const file = document.getElementById("foto")?.files?.[0];
-
-      let fotoUrl = editing?.foto_url || null;
-      if (file) {
-        fotoUrl = await uploadMenuFoto(file);
-      }
+      if (file) formData.append("foto", file);
 
       if (editing) {
-        const { error } = await supabase
-          .from("menus")
-          .update({ nama, harga, kategori, foto_url: fotoUrl })
-          .eq("id", editing.id);
-        if (error) throw error;
+        await apiFetch(`/api/menus/${encodeURIComponent(editing.id)}`, {
+          method: "PUT",
+          body: formData,
+        });
         state.message = "Menu diperbarui.";
       } else {
-        const { error } = await supabase
-          .from("menus")
-          .insert({ nama, harga, kategori, foto_url: fotoUrl, aktif: true });
-        if (error) throw error;
+        await apiFetch("/api/menus", {
+          method: "POST",
+          body: formData,
+        });
         state.message = "Menu ditambahkan.";
       }
 
@@ -645,34 +601,31 @@ function renderApp() {
       const id = btn.dataset.del;
       state.error = "";
       state.message = "";
-      const { error } = await supabase.from("menus").update({ aktif: false }).eq("id", id);
-      if (error) {
-        state.error = error.message;
-        renderApp();
-        return;
+      try {
+        await apiFetch(`/api/menus/${encodeURIComponent(id)}`, { method: "DELETE" });
+        if (String(state.editingId) === String(id)) state.editingId = null;
+        state.message = "Menu dinonaktifkan.";
+        await loadMenus();
+      } catch (err) {
+        state.error = err.message;
       }
-      if (state.editingId === id) state.editingId = null;
-      state.message = "Menu dinonaktifkan.";
-      await loadMenus();
       renderApp();
     });
   });
 }
 
 async function init() {
-  if (!isConfigured || !supabase) {
-    renderConfigNotice();
+  if (!state.token) {
+    renderLogin();
     return;
   }
-  const { data } = await supabase.auth.getSession();
-  state.session = data.session;
-  if (state.session) {
-    await loadMenus();
-    await loadOrdersToday();
-    renderApp();
-  } else {
+  await loadMenus();
+  if (!state.token) {
     renderLogin();
+    return;
   }
+  await loadOrdersToday();
+  renderApp();
 }
 
 init();
